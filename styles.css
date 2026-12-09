@@ -1345,3 +1345,312 @@ body {
         transform: rotate(360deg);
     }
 }
+
+/* ===================================
+   MOBILE-FIRST REFINEMENTS
+   Phones are the primary audience. These rules
+   tighten spacing, tap targets and motion for small screens.
+   =================================== */
+
+html {
+    -webkit-text-size-adjust: 100%;
+}
+
+img {
+    max-width: 100%;
+    height: auto;
+}
+
+/* Only lift cards on devices that actually hover; on touch
+   screens hover effects stick after a tap and look broken. */
+@media (hover: none) {
+    .amenity-card:hover,
+    .spec-card:hover,
+    .unit-card:hover,
+    .unit-card.featured-unit:hover,
+    .term-item:hover,
+    .info-card:hover {
+        transform: none;
+    }
+
+    .amenity-card:hover .amenity-icon img {
+        transform: none;
+    }
+}
+
+@media (max-width: 768px) {
+    /* Hero: use the real visible height on mobile browsers (address bar aware) */
+    .hero-section {
+        height: 100vh;
+        height: 100svh;
+        min-height: 560px;
+    }
+
+    .hero-content {
+        padding: 1.5rem 1.25rem;
+    }
+
+    .cta-button {
+        min-height: 48px;
+        display: inline-flex;
+        align-items: center;
+    }
+
+    .scroll-indicator {
+        bottom: 1.25rem;
+    }
+
+    /* Featured banner: stack and centre cleanly */
+    .featured-details {
+        flex-direction: column;
+        gap: 1.25rem;
+    }
+
+    .featured-cta {
+        width: 100%;
+        max-width: 320px;
+        min-height: 48px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        box-sizing: border-box;
+    }
+
+    /* Section headings: slightly smaller, comfortable line length */
+    .section-title {
+        margin-bottom: 2rem;
+        padding-bottom: 0.85rem;
+        line-height: 1.25;
+    }
+
+    /* Amenity cards: shorter photos so more content fits a screen */
+    .amenity-icon {
+        height: 170px;
+        margin-bottom: 1.1rem;
+    }
+
+    .amenity-card,
+    .spec-card,
+    .term-item {
+        padding: 1.4rem;
+    }
+
+    .amenities-grid,
+    .specs-grid,
+    .units-container,
+    .terms-container {
+        gap: 1.25rem;
+        margin-top: 2rem;
+    }
+
+    /* Unit cards: keep the status badge fully on-screen */
+    .unit-card {
+        padding: 1.5rem 1.25rem;
+        border-radius: 18px;
+    }
+
+    .unit-status-badge {
+        right: 12px;
+        font-size: 0.75rem;
+        padding: 0.4rem 1rem;
+        white-space: nowrap;
+    }
+
+    .featured-ribbon {
+        display: none;
+    }
+
+    .unit-header {
+        margin-top: 1.25rem;
+        margin-bottom: 1.1rem;
+    }
+
+    .unit-floor {
+        font-size: 1.3rem;
+    }
+
+    .unit-pricing {
+        padding: 1.1rem;
+        margin-bottom: 1.1rem;
+    }
+
+    .unit-button {
+        min-height: 48px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+    }
+
+    .unit-card.occupied .unit-button {
+        pointer-events: none;
+    }
+
+    /* Advance notice: left-aligned, readable */
+    .advance-notice {
+        padding: 1.25rem;
+        gap: 0.75rem;
+        text-align: left;
+        flex-direction: row;
+        align-items: flex-start;
+        margin-top: 2rem;
+    }
+
+    .advance-notice p {
+        font-size: 1rem;
+    }
+
+    .term-item {
+        flex-direction: row;
+        text-align: left;
+        align-items: flex-start;
+        gap: 1rem;
+    }
+
+    .term-icon {
+        font-size: 2rem;
+    }
+
+    /* Schedule form: full-width fields, iOS-safe input size */
+    .schedule-section {
+        padding: 3rem 0.75rem;
+    }
+
+    .form-container {
+        padding: 1.5rem 1.1rem;
+        border-radius: 16px;
+        box-shadow: var(--shadow-md);
+    }
+
+    .visit-form {
+        gap: 1.1rem;
+    }
+
+    .form-group input,
+    .form-group select,
+    .form-group textarea {
+        min-height: 48px;
+    }
+
+    .submit-button {
+        min-height: 52px;
+    }
+
+    .footer {
+        padding: 1.5rem 1rem calc(1.5rem + env(safe-area-inset-bottom));
+    }
+}
+
+@media (max-width: 360px) {
+    .logo-title {
+        font-size: 2.6rem;
+        letter-spacing: 0.08em;
+    }
+
+    .featured-price {
+        font-size: 2.4rem;
+    }
+
+    .section-container {
+        padding-left: 1rem;
+        padding-right: 1rem;
+    }
+}
+
+/* Hero title stays on one line on phones */
+@media (max-width: 768px) {
+    .logo-title {
+        font-size: clamp(2.2rem, 11vw, 3.5rem);
+        letter-spacing: 0.1em;
+        white-space: nowrap;
+    }
+}
+
+/* ===================================
+   FLOOR PLAN (virtual tour) PAGES
+   =================================== */
+
+body.tour {
+    background: #f4f4f6;
+    min-height: 100vh;
+}
+
+.tour-bar {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    padding: calc(0.7rem + env(safe-area-inset-top)) 1rem 0.7rem;
+    background: var(--primary-color);
+    color: var(--text-light);
+}
+
+.tour-back {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    color: var(--accent-light);
+    text-decoration: none;
+    font-weight: 600;
+    font-size: 0.95rem;
+}
+
+.tour-title {
+    font-family: 'Playfair Display', serif;
+    font-size: 1.1rem;
+    margin-left: auto;
+}
+
+.tour-hint {
+    text-align: center;
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+    padding: 0.6rem 1rem 0;
+}
+
+.tour-scroll {
+    overflow: auto;
+    -webkit-overflow-scrolling: touch;
+    padding: 0.5rem 0 1.5rem;
+}
+
+.tour-scroll .gnd {
+    width: auto;
+    max-width: none;
+    min-width: 100%;
+    height: auto;
+}
+
+@media (max-width: 768px) {
+    .tour-scroll .gnd {
+        width: 900px;
+    }
+}
+
+@media (min-width: 769px) {
+    .tour-hint { display: none; }
+    .tour-scroll .gnd { width: 100%; max-width: 1400px; margin: 0 auto; }
+}
+
+/* Buttons should use the site font, not the browser default */
+button,
+input,
+select,
+textarea {
+    font-family: inherit;
+}
+
+.footer-admin a {
+    display: inline-block;
+    padding: 0.6rem 0.25rem;
+    color: var(--accent-light);
+    text-decoration: none;
+    opacity: 0.8;
+    font-size: 0.85rem;
+}
+
+.footer-admin a:hover {
+    opacity: 1;
+    text-decoration: underline;
+}
