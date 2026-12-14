@@ -25,10 +25,11 @@
 
     const CYCLE_MONTHS = 12;    // rent increase and tenant maintenance both repeat yearly
     const SOON_DAYS = 30;       // something is "due" this many days before its date
+    const DEFAULT_UNTIL = '2027-01';   // overall report counts rent increases up to the end of this month
 
     const PROPERTIES = [
-        { id: 'an', name: 'AN Manzil' },
-        { id: 'nm', name: 'Nadeem Manzil' }
+        { id: 'an', name: 'AN Manzil', address: 'No. 92, 4th Main Road, Papanna Block, Ganganagar, Bangalore' },
+        { id: 'nm', name: 'Nadeem Manzil', address: 'No. 23, 8th Main, 9th Cross, SBM Colony, Mathikere, Bangalore 560032' }
     ];
     const propName = id => (PROPERTIES.find(p => p.id === id) || { name: id || '' }).name;
     const UNITS = ['Ground Floor', 'Second Floor', 'Third Floor - Front', 'Third Floor - Rear'];
@@ -46,7 +47,7 @@
         view: 'tenants',
         tenants: [], filter: 'all', editingId: null,
         building: [], bProp: 'an', year: new Date().getFullYear(), editingItem: null,
-        endingId: null, pastOpen: false,
+        endingId: null, pastOpen: false, reportId: null, until: '2027-01',
         passcode: '', loaded: false, blocked: '', open: new Set()
     };
 
@@ -426,6 +427,7 @@
 
     const ICON_CHEV = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
     const ICON_CHECK = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 5 5L20 7"/></svg>';
+    const ICON_DOC = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h6"/></svg>';
     const ICON_PLUS = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
 
     function propSeg(selected, withAll, counts) {
@@ -457,6 +459,7 @@
                     <a class="ov-stat ${due ? 'due' : 'zero'}" href="#sec-due"><i class="dot" aria-hidden="true"></i><span><b>${due}</b><span>Due</span></span></a>
                     <a class="ov-stat good" href="#sec-good"><i class="dot" aria-hidden="true"></i><span><b>${good}</b><span>All good</span></span></a>
                 </div>
+                <button type="button" class="ov-report" data-action="overall">${ICON_DOC}Overall report</button>
             </div>`;
     }
 
@@ -539,7 +542,10 @@
                 </dl>
                 ${scheduleList(c)}
                 <div class="t-actions">${actions.join('')}</div>
-                <div class="t-end"><button type="button" class="btn-text danger" data-action="end" data-id="${esc(t.id)}">End tenancy</button></div>
+                <div class="t-end">
+                    <button type="button" class="btn-text" data-action="report" data-id="${esc(t.id)}">${ICON_DOC}Report</button>
+                    <button type="button" class="btn-text danger" data-action="end" data-id="${esc(t.id)}">End tenancy</button>
+                </div>
             </div>
         </details>`;
     }
@@ -571,6 +577,7 @@
                     <button type="button" class="btn btn-gold" data-action="reinstate" data-id="${esc(t.id)}">Reinstate</button>
                     <button type="button" class="btn" data-action="edit" data-id="${esc(t.id)}">Edit</button>
                 </div>
+                <div class="t-end"><button type="button" class="btn-text" data-action="report" data-id="${esc(t.id)}">${ICON_DOC}Report</button></div>
             </div>
         </details>`;
     }
@@ -970,6 +977,356 @@
         if (await withSaving(null, () => saveTenant(Object.assign({}, t, { endDate: '' })))) { render(); toast('Tenant reinstated'); }
     }
 
+    /* ---------- Tenant report (preview, then print / save as PDF) ---------- */
+
+    const PAGE_TITLE = document.title;
+
+    function tenureLong(from, to) {
+        if (!from || !to || from > to) return '';
+        const m = monthsBetween(from, to);
+        const y = Math.floor(m / 12), r = m % 12;
+        const parts = [];
+        if (y) parts.push(plural(y, 'year', 'years'));
+        if (r) parts.push(plural(r, 'month', 'months'));
+        return parts.length ? parts.join(' ') : 'less than a month';
+    }
+
+    function attentionText(i, c) {
+        const when = i.date ? ` (${whenText(i.date, c.today)})` : '';
+        if (i.kind === 'setup') return 'Add the starting rent to the record so the expected rent can be worked out.';
+        if (i.kind === 'agreement') return 'The rental agreement document has not been updated.';
+        if (i.kind === 'maint') return `Annual maintenance of ${money(c.maint.amount)} is due on ${fmtDate(i.date)}${when}.`;
+        if (i.over) return `Rent should be raised to ${money(i.to)}. This was due on ${fmtDate(i.date)}${when}.`;
+        return `Rent goes up to ${money(i.to)} on ${fmtDate(i.date)}${when}.`;
+    }
+
+    function reportHTML(t) {
+        const today = startOfToday();
+        const c = compute(t, today);
+        const P = PROPERTIES.find(p => p.id === t.property) || { name: t.property || '', address: '' };
+        const ended = c.ended;
+        const ref = ended ? c.endDate : today;
+        const { start, pct, cur, moveIn } = c;
+        const maintAmount = num(t.maintenance);
+
+        // Full rent history up to today (or the move-out date), plus the next step for current tenants
+        let steps = [];
+        if (start > 0 && moveIn) {
+            steps = rentSchedule(start, pct, moveIn, ref);
+            if (ended) steps = steps.filter(s => s.date <= ref);
+        }
+        const past = steps.filter(s => s.date <= ref);
+        const expected = past.length ? past[past.length - 1].rent : start;
+        const increases = Math.max(0, past.length - 1);
+        const gap = steps.length ? expected - cur : 0;
+        const next = ended ? null : (steps.find(s => s.i >= 1 && s.date > today) || null);
+        const stay = tenureLong(moveIn, ref);
+        const where = esc([P.name, t.unit].filter(Boolean).join(', '));
+        const name = esc(t.name);
+
+        // Plain-language summary
+        const lines = [];
+        lines.push(ended
+            ? `${name} stayed at ${where} from ${fmtDate(moveIn)} to ${fmtDate(c.endDate)}${stay ? ` (${stay})` : ''}.`
+            : `${name} has been staying at ${where} since ${fmtDate(moveIn)}${stay ? ` (${stay})` : ''}.`);
+        const rentWord = ended ? 'The last rent' : 'The current rent';
+        if (!steps.length) {
+            lines.push(`${rentWord} is <b>${money(cur)}</b> a month. The starting rent is not recorded, so the expected rent cannot be worked out yet.`);
+        } else if (!(pct > 0)) {
+            lines.push(`${rentWord} is <b>${money(cur)}</b> a month. No yearly increase is set, so the expected rent stays at ${money(start)}.`);
+        } else {
+            lines.push(`Starting from ${money(start)} with a ${pct}% increase every year, the rent ${ended ? 'should have been' : 'should now be'} <b>${money(expected)}</b> a month.`);
+            const verb = ended ? 'was' : 'is';
+            if (gap > 0) lines.push(`${rentWord} of ${money(cur)} ${verb} <b>${money(gap)} a month less</b> than this.`);
+            else if (gap < 0) lines.push(`${rentWord} of ${money(cur)} ${verb} ${money(-gap)} a month more than this.`);
+            else lines.push(`${rentWord} of ${money(cur)} ${ended ? 'matched' : 'matches'} this.`);
+        }
+        if (next) lines.push(`The next increase is due on <b>${fmtDate(next.date)}</b> (${whenText(next.date, today)}), when the rent becomes ${money(next.rent)}.`);
+
+        // At a glance
+        const box = (label, value, note, cls) =>
+            `<div class="r-box ${cls || ''}"><span class="k">${label}</span><span class="v">${value}</span>${note ? `<span class="s">${note}</span>` : ''}</div>`;
+        let diff;
+        if (!steps.length) diff = box('Difference', '—', 'starting rent missing');
+        else if (gap > 0) diff = box('Difference', `${money(gap)} less`, 'per month, below plan', 'bad');
+        else if (gap < 0) diff = box('Difference', `${money(-gap)} more`, 'per month, above plan');
+        else diff = box('Difference', 'On track', 'matches the plan', 'good');
+
+        const boxes = [
+            box(ended ? 'Last rent' : 'Rent now', money(cur), 'per month'),
+            box('Expected rent', steps.length ? money(expected) : '—',
+                !steps.length ? 'add starting rent' : (pct > 0 ? `after ${plural(increases, 'yearly increase', 'yearly increases')} of ${pct}%` : 'no yearly increase')),
+            diff,
+            ended
+                ? box('Moved out', fmtDate(c.endDate), stay ? `stayed ${stay}` : '')
+                : box('Next increase', next ? fmtDate(next.date) : 'Not set', next ? `to ${money(next.rent)} · ${whenText(next.date, today)}` : 'no yearly % set', c.sched && c.sched.status === 'due' ? 'warn' : ''),
+            box('Annual maintenance', maintAmount ? money(maintAmount) : 'None',
+                c.maint ? `next due ${fmtDate(c.maint.date)}` : (maintAmount ? 'per year' : ''),
+                c.maint && c.maint.status === 'over' ? 'bad' : (c.maint && c.maint.status === 'due' ? 'warn' : '')),
+            box('Advance paid', c.advance ? money(c.advance) : '—', 'one-time, at move-in'),
+            box(ended ? 'Moved in' : 'Staying since', fmtDate(moveIn), ended ? '' : stay),
+            box('Agreement', c.agreement ? 'Updated' : 'Not updated', c.agreement ? 'document on file' : 'document pending', c.agreement ? 'good' : 'warn')
+        ];
+
+        // Needs attention (current tenants only)
+        let attention = '';
+        if (!ended) {
+            attention = c.items.length
+                ? `<section class="r-sec"><h2>Needs attention</h2><ul class="r-attn">${c.items.map(i => `<li class="${i.over ? 'bad' : ''}">${esc(attentionText(i, c))}</li>`).join('')}</ul></section>`
+                : `<section class="r-sec"><h2>Needs attention</h2><p class="r-ok">Nothing needs attention right now.</p></section>`;
+        }
+
+        // Rent history
+        let history = '';
+        if (steps.length) {
+            const rows = steps.map(s => {
+                const prev = s.i > 0 ? steps[s.i - 1].rent : null;
+                let status, cls = '';
+                if (s.i === 0) status = 'Starting rent';
+                else if (!ended && s.date > today) { status = 'Upcoming'; cls = 'up'; }
+                else if (cur >= s.rent) { status = 'Applied'; cls = 'ok'; }
+                else { status = ended ? 'Not applied' : 'Not yet applied'; cls = 'no'; }
+                return `<tr>
+                    <td><b>Year ${s.i + 1}</b><small>from ${fmtDate(s.date)}</small></td>
+                    <td class="num">${money(s.rent)}</td>
+                    <td class="num">${prev == null ? '—' : '+' + money(s.rent - prev)}</td>
+                    <td><span class="r-st ${cls}">${status}</span></td>
+                </tr>`;
+            }).join('');
+            const anniv = moveIn.toLocaleDateString('en-IN', { day: 'numeric', month: 'long' });
+            const note = pct > 0
+                ? `The rent goes up by ${pct}% every year on ${anniv} (the move-in anniversary), rounded to the nearest rupee. “Applied” means the current rent has reached that amount.`
+                : 'No yearly increase is set for this tenant.';
+            history = `
+                <section class="r-sec">
+                    <h2>Rent history</h2>
+                    <table class="r-table">
+                        <thead><tr><th>Period</th><th class="num">Rent / month</th><th class="num">Increase</th><th>Status</th></tr></thead>
+                        <tbody>${rows}</tbody>
+                    </table>
+                    <p class="r-note">${note}</p>
+                </section>`;
+        }
+
+        // Yearly costs (current tenants only)
+        let costs = '';
+        if (!ended) {
+            const yearRent = cur * 12;
+            costs = `
+                <section class="r-sec">
+                    <h2>Yearly costs</h2>
+                    <table class="r-table r-costs">
+                        <tbody>
+                            <tr><td>Rent for 12 months <small>at ${money(cur)} a month</small></td><td class="num">${money(yearRent)}</td></tr>
+                            <tr><td>Annual maintenance <small>elevator AMC, water tank cleaning, drainage clearing, EV charging</small></td><td class="num">${maintAmount ? money(maintAmount) : '—'}</td></tr>
+                            <tr class="tot"><td>Total for the year</td><td class="num">${money(yearRent + maintAmount)}</td></tr>
+                        </tbody>
+                    </table>
+                    <p class="r-note">${c.advance ? `The advance of ${money(c.advance)} was paid once at move-in and is not included above. ` : ''}${t.maintLast ? `Maintenance was last billed for ${fmtDate(parseISO(t.maintLast))}.` : ''}</p>
+                </section>`;
+        }
+
+        return `
+            <header class="r-head">
+                <div><div class="r-brand">AN Manzil</div><div class="r-kind">Tenant report</div></div>
+                <div class="r-date">Prepared on<br><b>${fmtDate(today)}</b></div>
+            </header>
+
+            <section class="r-who">
+                <h1 id="rTitle">${name}</h1>
+                <p class="r-where">${where}</p>
+                ${P.address ? `<p class="r-addr">${esc(P.address)}</p>` : ''}
+                <span class="r-chip ${ended ? 'off' : ''}">${ended ? `Past tenant · moved out ${fmtDate(c.endDate)}` : 'Current tenant'}</span>
+            </section>
+
+            <section class="r-sec">
+                <h2>Summary</h2>
+                <div class="r-summary">${lines.map(l => `<p>${l}</p>`).join('')}</div>
+            </section>
+
+            <section class="r-sec">
+                <h2>At a glance</h2>
+                <div class="r-grid">${boxes.join('')}</div>
+            </section>
+
+            ${attention}
+            ${history}
+            ${costs}
+
+            <section class="r-sign">
+                <div><span class="line"></span>Owner signature &amp; date</div>
+                <div><span class="line"></span>Tenant signature &amp; date</div>
+            </section>
+
+            <footer class="r-foot">Prepared on ${fmtDate(today)} from AN Manzil records. Rent figures follow the yearly increase plan and are not a record of payments received.</footer>`;
+    }
+
+    function monthValue(d) { return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; }
+
+    // How the next yearly increase looks in the overall table
+    function dueCell(c, today) {
+        const cap = x => x.charAt(0).toUpperCase() + x.slice(1);
+        if (!c.sched) return { text: 'Add starting rent', sub: '', cls: 'warn' };
+        if (c.sched.status === 'over') return { text: cap(whenText(c.sched.date, today)), sub: `since ${fmtDate(c.sched.date)}`, cls: 'bad' };
+        if (c.sched.next) return { text: cap(whenText(c.sched.next.date, today)), sub: fmtDate(c.sched.next.date), cls: c.sched.status === 'due' ? 'warn' : '' };
+        return { text: 'No yearly increase', sub: '', cls: '' };
+    }
+
+    function overallHTML() {
+        const today = startOfToday();
+        const minMonth = monthValue(today);
+        if (!/^\d{4}-\d{2}$/.test(state.until) || state.until < minMonth) state.until = DEFAULT_UNTIL >= minMonth ? DEFAULT_UNTIL : minMonth;
+        const [uy, um] = state.until.split('-').map(Number);
+        const cutoff = new Date(uy, um, 0);   // last day of the chosen month
+        const untilShort = cutoff.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
+        const untilLong = fmtDate(cutoff);
+
+        const unitRank = u => { const i = UNITS.indexOf(u); return i === -1 ? 99 : i; };
+        const rows = state.tenants.map(t => ({ t, c: compute(t, today) })).filter(r => !r.c.ended).map(r => {
+            const c = r.c;
+            let target = null, rise = 0;
+            if (c.start > 0 && c.moveIn) {
+                const upto = rentSchedule(c.start, c.pct, c.moveIn, cutoff).filter(x => x.date <= cutoff);
+                target = upto.length ? upto[upto.length - 1].rent : c.start;
+                rise = Math.max(0, target - c.cur);
+            }
+            return Object.assign(r, { target, rise });
+        });
+
+        const sum = list => ({
+            start: list.reduce((a, r) => a + (r.c.start || 0), 0),
+            cur: list.reduce((a, r) => a + r.c.cur, 0),
+            rise: list.reduce((a, r) => a + r.rise, 0)
+        });
+        const totalRow = (label, list, cls) => {
+            const x = sum(list);
+            return `<tr class="${cls}"><td colspan="3">${label}</td><td class="num">${money(x.start)}</td><td class="num">${money(x.cur)}</td><td></td><td class="num">${x.rise > 0 ? '+' + money(x.rise) : '—'}</td></tr>`;
+        };
+        const tenantRow = r => {
+            const { t, c } = r, d = dueCell(c, today);
+            const inc = r.target == null ? '<td class="num">—</td>'
+                : (r.rise > 0 ? `<td class="num pos">+${money(r.rise)}<small>to ${money(r.target)}</small></td>` : '<td class="num">—<small>none due</small></td>');
+            return `<tr>
+                <td class="nm"><b>${esc(t.name)}</b></td>
+                <td>${esc(t.unit) || '—'}</td>
+                <td>${fmtDate(c.moveIn)}</td>
+                <td class="num">${c.start ? money(c.start) : '—'}</td>
+                <td class="num">${money(c.cur)}</td>
+                <td class="due ${d.cls}">${esc(d.text)}${d.sub ? `<small>${esc(d.sub)}</small>` : ''}</td>
+                ${inc}
+            </tr>`;
+        };
+
+        let body = '';
+        PROPERTIES.forEach(P => {
+            const list = rows.filter(r => r.t.property === P.id)
+                .sort((a, b) => unitRank(a.t.unit) - unitRank(b.t.unit) || a.t.name.localeCompare(b.t.name));
+            if (!list.length) return;
+            body += `<tr class="grp"><td colspan="7">${esc(P.name)}<span>${plural(list.length, 'tenant', 'tenants')}</span></td></tr>`
+                + list.map(tenantRow).join('') + totalRow(`${esc(P.name)} total`, list, 'sub');
+        });
+        // Tenants whose property is missing or unknown still appear
+        const known = PROPERTIES.map(p => p.id);
+        const other = rows.filter(r => known.indexOf(r.t.property) === -1);
+        if (other.length) body += `<tr class="grp"><td colspan="7">Other<span>${plural(other.length, 'tenant', 'tenants')}</span></td></tr>`
+            + other.map(tenantRow).join('') + totalRow('Other total', other, 'sub');
+
+        const all = sum(rows);
+        const behind = rows.filter(r => r.c.sched && r.c.sched.status === 'over');
+        const noStart = rows.filter(r => !r.c.sched);
+
+        const lines = [];
+        if (!rows.length) lines.push('There are no current tenants.');
+        else {
+            lines.push(`There ${rows.length === 1 ? 'is' : 'are'} <b>${plural(rows.length, 'current tenant', 'current tenants')}</b>. Together they pay <b>${money(all.cur)}</b> a month in rent.`);
+            lines.push(all.rise > 0
+                ? `By ${untilLong}, yearly increases should add <b>${money(all.rise)} a month</b>, taking the total to <b>${money(all.cur + all.rise)}</b>.`
+                : `No rent increase is due by ${untilLong}.`);
+            if (behind.length) lines.push(`Already behind the plan: ${behind.map(r => `<b>${esc(r.t.name)}</b>`).join(', ')}. Their rent should be raised now.`);
+            if (noStart.length) lines.push(`Starting rent is missing for ${noStart.map(r => esc(r.t.name)).join(', ')}, so their increases cannot be worked out.`);
+        }
+
+        return `
+            <header class="r-head">
+                <div><div class="r-brand">AN Manzil</div><div class="r-kind">Overall rent report</div></div>
+                <div class="r-date">Prepared on<br><b>${fmtDate(today)}</b></div>
+            </header>
+
+            <section class="r-who">
+                <h1 id="rTitle">All properties</h1>
+                <p class="r-where">${PROPERTIES.map(p => esc(p.name)).join(' · ')}</p>
+                <span class="r-chip">Rent increases counted up to ${untilLong}</span>
+            </section>
+
+            <div class="r-ctl">
+                <label for="r-until">Count rent increases up to</label>
+                <input type="month" id="r-until" name="until" value="${state.until}" min="${minMonth}">
+            </div>
+
+            <section class="r-sec">
+                <h2>Summary</h2>
+                <div class="r-summary">${lines.map(l => `<p>${l}</p>`).join('')}</div>
+            </section>
+
+            <section class="r-sec">
+                <h2>Rent by tenant</h2>
+                <div class="r-scroll">
+                    <table class="r-table r-wide">
+                        <thead><tr>
+                            <th>Tenant</th><th>Floor</th><th>Start date</th>
+                            <th class="num">Start rent</th><th class="num">Current rent</th>
+                            <th>Months due for rent increase</th><th class="num">Rent increase till ${untilShort}</th>
+                        </tr></thead>
+                        <tbody>${body || '<tr><td colspan="7">No current tenants.</td></tr>'}</tbody>
+                        ${rows.length > 1 ? `<tfoot>${totalRow('All properties', rows, 'tot')}</tfoot>` : ''}
+                    </table>
+                </div>
+                <p class="r-note"><b>Months due</b> is the time until the next yearly increase, or how late it is if the rent is behind the plan. <b>Rent increase till ${untilShort}</b> is the extra monthly rent that should be charged by ${untilLong}, compared with today’s rent.</p>
+            </section>
+
+            <footer class="r-foot">Prepared on ${fmtDate(today)} from AN Manzil records. Rent figures follow the yearly increase plan and are not a record of payments received. Past tenants are not included.</footer>`;
+    }
+
+    function openOverall() {
+        state.reportId = 'overall';
+        $('#report').innerHTML = overallHTML();
+        $('#reportWrap').hidden = false;
+        $('#reportWrap').scrollTop = 0;
+        document.body.classList.add('report-open');
+        document.body.style.overflow = 'hidden';
+    }
+
+    function openReport(id) {
+        const t = state.tenants.find(x => x.id === id);
+        if (!t) return;
+        state.reportId = id;
+        $('#report').innerHTML = reportHTML(t);
+        $('#reportWrap').hidden = false;
+        $('#reportWrap').scrollTop = 0;
+        document.body.classList.add('report-open');
+        document.body.style.overflow = 'hidden';
+    }
+
+    function closeReport() {
+        $('#reportWrap').hidden = true;
+        document.body.classList.remove('report-open');
+        document.body.style.overflow = $('#lock').hidden ? '' : 'hidden';
+        document.title = PAGE_TITLE;
+        state.reportId = null;
+    }
+
+    function printReport() {
+        const overall = state.reportId === 'overall';
+        const t = overall ? null : state.tenants.find(x => x.id === state.reportId);
+        if (!overall && !t) return;
+        if (typeof window.print !== 'function') return toast('Printing is not available in this browser. Open the page in Chrome or Safari.', true);
+        // Most browsers use the page title as the suggested PDF file name
+        document.title = overall
+            ? `AN Manzil overall rent report - ${toISO(startOfToday())}`
+            : `${t.name} - AN Manzil tenant report - ${toISO(startOfToday())}`;
+        window.print();
+    }
+
     /* ---------- Building add / edit ---------- */
 
     // Suggest the next due date from the latest entry of the same type
@@ -1173,6 +1530,7 @@
             if (action === 'agree') markAgreement(id);
             if (action === 'end') openEnd(id);
             if (action === 'reinstate') reinstateTenant(id);
+            if (action === 'report') openReport(id);
         });
         // <details> toggle does not bubble, so listen in the capture phase to remember what is open
         lists.addEventListener('toggle', e => {
@@ -1192,6 +1550,7 @@
         });
 
         $('#overview').addEventListener('click', e => {
+            if (e.target.closest('[data-action="overall"]')) { openOverall(); return; }
             const a = e.target.closest('a[href^="#"]');
             if (!a) return;
             e.preventDefault();
@@ -1208,6 +1567,16 @@
         $('#itemForm').addEventListener('submit', saveItemFromForm);
         $('#itemForm').addEventListener('input', clearErrors);
         $('#endForm').addEventListener('submit', saveEndForm);
+        $('#reportClose').addEventListener('click', closeReport);
+        $('#report').addEventListener('change', e => {
+            if (e.target.name !== 'until' || state.reportId !== 'overall') return;
+            state.until = e.target.value;
+            const top = $('#reportWrap').scrollTop;
+            $('#report').innerHTML = overallHTML();
+            $('#reportWrap').scrollTop = top;
+        });
+        $('#reportPrint').addEventListener('click', printReport);
+        window.addEventListener('afterprint', () => { document.title = PAGE_TITLE; });
         $('#endForm').addEventListener('input', clearErrors);
         $('#tenantForm').addEventListener('input', e => {
             const f = $('#tenantForm').elements;
@@ -1222,6 +1591,7 @@
         document.addEventListener('keydown', e => {
             if (e.key !== 'Escape') return;
             if (!$('#menu').hidden) setMenu(false);
+            else if (!$('#reportWrap').hidden) closeReport();
             else closeSheets();
         });
 

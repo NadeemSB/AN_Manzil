@@ -12,11 +12,19 @@
  *   Tenants  — one row per tenant. endDate (move-out) keeps ended tenants as history;
  *              agreement is 'yes' once the agreement document is updated (added in version 5)
  *   Building — elevator AMC, tank cleaning and common-area expenses (added in version 4)
+ *
+ * The travel luggage assistant (luggage/ in the repo) adds four more tabs, created
+ * the same way on first use: Wardrobe, Trips, Bags and Packing. It uses the same
+ * passcode. VERSION stays 5 on purpose so dashboard.js is unaffected; the luggage
+ * page checks LUGGAGE_VERSION instead.
+ *
  * Tabs and columns are created or upgraded automatically. Columns you add yourself
- * are left alone.
+ * are left alone (except on the Packing tab, which is rewritten when a trip's list
+ * is regenerated).
  */
 
 var VERSION = 5;
+var LUGGAGE_VERSION = 2;  // 2: wardrobe photos
 
 var TABLES = {
   tenants: {
@@ -34,6 +42,45 @@ var TABLES = {
     numbers: ['amount'],
     required: ['property', 'type'],
     allowed: { type: ['amc', 'tank', 'common'] },
+    aliases: {}
+  },
+
+  // ----- Travel luggage assistant -----
+  wardrobe: {
+    sheet: 'Wardrobe',
+    columns: ['id', 'name', 'category', 'warmth', 'qty', 'wears', 'notes', 'photo'],
+    numbers: ['warmth', 'qty', 'wears'],   // warmth 1 light - 3 heavy; wears = wears before it needs a wash
+    required: ['name'],
+    allowed: { category: ['innerwear', 'socks', 'top', 'bottom', 'night', 'outer', 'formal', 'swim', 'footwear'] },
+    aliases: {},
+    // photo is a small square thumbnail as a data URL (the page shrinks it before upload).
+    // A sheet cell holds at most 50,000 characters.
+    long: { photo: 45000 },
+    images: ['photo']
+  },
+  trips: {
+    sheet: 'Trips',
+    columns: ['id', 'name', 'destination', 'country', 'lat', 'lon', 'startDate', 'endDate',
+              'purpose', 'laundry', 'climate'],
+    numbers: ['lat', 'lon'],
+    required: ['name'],
+    allowed: { purpose: ['leisure', 'business', 'wedding', 'trek', 'beach'], laundry: ['yes', 'no'] },
+    aliases: {}
+  },
+  bags: {
+    sheet: 'Bags',
+    columns: ['id', 'label', 'tripId'],
+    numbers: [],
+    required: ['label'],
+    allowed: {},
+    aliases: {}
+  },
+  packing: {
+    sheet: 'Packing',
+    columns: ['id', 'tripId', 'key', 'name', 'category', 'kind', 'need', 'bagId'], // bagId set = packed in that bag
+    numbers: ['need'],
+    required: ['tripId'],
+    allowed: { kind: ['item', 'missing', 'essential', 'extra'] }, // extra = added by hand in a bag
     aliases: {}
   }
 };
@@ -84,6 +131,19 @@ function doPost(e) {
         return json_({ ok: true });
       case 'delete':
         remove_(table_(req.table), req.id);
+        return json_({ ok: true });
+      case 'luggageList':
+        return json_({
+          ok: true,
+          luggage: LUGGAGE_VERSION,
+          wardrobe: readAll_(TABLES.wardrobe),
+          trips: readAll_(TABLES.trips),
+          bags: readAll_(TABLES.bags),
+          packing: readAll_(TABLES.packing)
+        });
+      case 'saveMany': // { table, records, removeWhere?: { field, value } }
+        if (!req.table) throw new Error('missing_table');
+        saveMany_(table_(req.table), req.records, req.removeWhere);
         return json_({ ok: true });
       case 'replaceAll': {
         // Validate everything before touching either tab
@@ -237,8 +297,14 @@ function clean_(T, rec) {
     if (T.numbers.indexOf(key) !== -1) {
       var n = parseFloat(v);
       out[key] = isFinite(n) ? n : '';
+    } else if (T.images && T.images.indexOf(key) !== -1) {
+      var s = v == null ? '' : String(v);
+      if (s && (s.length > T.long[key] || !/^data:image\/(webp|jpeg|png);base64,[A-Za-z0-9+\/=]+$/.test(s))) {
+        throw new Error('invalid_' + key);
+      }
+      out[key] = s;
     } else {
-      out[key] = v == null ? '' : String(v).slice(0, MAX_TEXT);
+      out[key] = v == null ? '' : String(v).slice(0, (T.long && T.long[key]) || MAX_TEXT);
     }
   });
 
@@ -278,6 +344,26 @@ function upsert_(T, record) {
   T.columns.forEach(function (key) { vals[L.map[key] - 1] = data[key]; });
 
   if (rng) rng.setValues([vals]); else sh.appendRow(vals);
+}
+
+// Save many records in one go. Records replace rows with the same id; removeWhere first
+// drops every row whose field equals value (used to rebuild one trip's packing list).
+function saveMany_(T, records, removeWhere) {
+  var list = cleanList_(T, records || []);
+  var existing = readAll_(T);
+
+  if (removeWhere && T.columns.indexOf(removeWhere.field) !== -1) {
+    existing = existing.filter(function (r) {
+      return String(r[removeWhere.field]) !== String(removeWhere.value);
+    });
+  }
+
+  var incoming = {};
+  list.forEach(function (r) { incoming[r.id] = true; });
+  var merged = existing.filter(function (r) { return !incoming[r.id]; }).concat(list);
+
+  if (merged.length > MAX_ROWS) throw new Error('too_many_rows');
+  writeAll_(T, merged);
 }
 
 function remove_(T, id) {
