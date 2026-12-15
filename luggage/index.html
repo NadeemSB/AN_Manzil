@@ -59,7 +59,7 @@
             <h1>Packd</h1>
             <p class="lock-sub">Pack smarter. Travel lighter.</p>
             <input class="inp" id="lockPass" type="password" autocomplete="current-password" placeholder="Your passcode" aria-label="Passcode" required>
-            <button class="btn btn-hot btn-block" type="submit">Unlock</button>
+            <button class="btn btn-hot btn-block" type="submit" id="lockGo"><span class="spin" aria-hidden="true"></span><span class="lock-go-text">Unlock</span></button>
             <p class="lock-msg" id="lockMsg" role="alert"></p>
         </form>
     </div>
@@ -196,6 +196,24 @@
                 <button class="btn btn-hot grow" type="submit">Save</button>
             </div>
         </form>
+    </dialog>
+
+    <!-- Add from wardrobe into a bag -->
+    <dialog class="sheet" id="wardDlg" aria-labelledby="wardTitle">
+        <div class="sheet-in">
+            <div class="sheet-head">
+                <h2 id="wardTitle">From wardrobe</h2>
+                <button class="icon-btn soft" type="button" data-close aria-label="Close">
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+                </button>
+            </div>
+            <p class="hint" id="wardSub"></p>
+            <input class="inp pick-search" id="wardSearch" type="search" placeholder="Search your wardrobe" aria-label="Search your wardrobe" autocomplete="off">
+            <ul class="pick-list" id="wardList"></ul>
+            <div class="sheet-foot">
+                <button class="btn btn-hot btn-block" type="button" data-close>Done</button>
+            </div>
+        </div>
     </dialog>
 
     <div id="printArea" aria-hidden="true"></div>

@@ -18,13 +18,22 @@
  * passcode. VERSION stays 5 on purpose so dashboard.js is unaffected; the luggage
  * page checks LUGGAGE_VERSION instead.
  *
+ * AI packing suggestions (optional) call Google's Gemini API from here, so the key
+ * never reaches the browser or GitHub. Add a Script property GEMINI_KEY with a key
+ * from https://aistudio.google.com/apikey. Optional: GEMINI_MODEL to override the model.
+ *
  * Tabs and columns are created or upgraded automatically. Columns you add yourself
  * are left alone (except on the Packing tab, which is rewritten when a trip's list
  * is regenerated).
  */
 
 var VERSION = 5;
-var LUGGAGE_VERSION = 2;  // 2: wardrobe photos
+var LUGGAGE_VERSION = 3;  // 2: wardrobe photos, 3: AI suggestions
+
+var GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
+var GEMINI_REVISION = '2026-05-20';
+var GEMINI_DEFAULT_MODEL = 'gemini-4-hydrogen';   // has a free tier
+var AI_PER_DAY = 40;                              // own cap, well under the free tier's daily limit
 
 var TABLES = {
   tenants: {
@@ -136,6 +145,7 @@ function doPost(e) {
         return json_({
           ok: true,
           luggage: LUGGAGE_VERSION,
+          ai: !!PropertiesService.getScriptProperties().getProperty('GEMINI_KEY'),
           wardrobe: readAll_(TABLES.wardrobe),
           trips: readAll_(TABLES.trips),
           bags: readAll_(TABLES.bags),
@@ -145,6 +155,9 @@ function doPost(e) {
         if (!req.table) throw new Error('missing_table');
         saveMany_(table_(req.table), req.records, req.removeWhere);
         return json_({ ok: true });
+      case 'aiSuggest': // { tripId } — reads everything else from the sheet
+        lock.releaseLock();   // the Gemini call can take a while; don't block other saves
+        return json_(aiSuggest_(req.tripId));
       case 'replaceAll': {
         // Validate everything before touching either tab
         var tenants = cleanList_(TABLES.tenants, req.tenants);
@@ -395,6 +408,164 @@ function writeAll_(T, cleaned) {
     });
     sh.getRange(2, 1, rows.length, L.width).setValues(rows);
   }
+}
+
+/* ---------- AI packing suggestions (Gemini) ---------- */
+
+// Builds a compact brief from the sheet: the trip, its current packing list, the
+// wardrobe (no photos) and what was packed on past trips, then asks Gemini for
+// changes. Only ids that exist in the wardrobe are allowed back.
+function aiSuggest_(tripId) {
+  var props = PropertiesService.getScriptProperties();
+  var key = props.getProperty('GEMINI_KEY');
+  if (!key) return { ok: false, error: 'ai_not_configured' };
+  if (!tripId || typeof tripId !== 'string') return { ok: false, error: 'missing_trip' };
+
+  // Daily cap so a stuck button can't drain the free quota
+  var day = Utilities.formatDate(new Date(), 'UTC', 'yyyy-MM-dd');
+  var used = props.getProperty('AI_DAY') === day ? Number(props.getProperty('AI_COUNT') || 0) : 0;
+  if (used >= AI_PER_DAY) return { ok: false, error: 'ai_daily_limit' };
+
+  var trips = readAll_(TABLES.trips);
+  var trip = trips.filter(function (t) { return t.id === tripId; })[0];
+  if (!trip) return { ok: false, error: 'trip_not_found' };
+  var wardrobe = readAll_(TABLES.wardrobe);
+  var packing = readAll_(TABLES.packing);
+
+  var byId = {};
+  wardrobe.forEach(function (w) { byId[w.id] = w; });
+
+  var brief = {
+    trip: {
+      name: trip.name, destination: trip.destination, country: trip.country,
+      start: trip.startDate, end: trip.endDate, purpose: trip.purpose, laundry: trip.laundry,
+      weather: safeParse_(trip.climate)
+    },
+    currentList: packing.filter(function (r) { return r.tripId === tripId; }).map(function (r) {
+      return { name: r.name, kind: r.kind, need: r.need, wardrobeId: byId[r.key] ? r.key : null };
+    }),
+    wardrobe: wardrobe.map(function (w) {
+      return { id: w.id, name: w.name, category: w.category, qty: w.qty, warmth: w.warmth,
+               daysPerWash: w.wears, notes: w.notes || undefined };
+    }),
+    habits: pastHabits_(trips, packing, tripId, byId)
+  };
+
+  var schema = {
+    type: 'object',
+    properties: {
+      summary: { type: 'string', description: 'Two or three sentences of packing advice for this trip.' },
+      suggestions: {
+        type: 'array',
+        description: 'Changes to the current list, most important first. At most 8.',
+        items: {
+          type: 'object',
+          properties: {
+            action: { type: 'string', enum: ['add', 'remove', 'more', 'fewer'] },
+            wardrobeId: { type: 'string', description: 'Id from the wardrobe, or empty for a non-clothing item.' },
+            name: { type: 'string', description: 'Short item name.' },
+            qty: { type: 'integer', description: 'Pieces to pack after the change (0 for remove).' },
+            reason: { type: 'string', description: 'One short sentence, specific to this trip.' }
+          },
+          required: ['action', 'wardrobeId', 'name', 'qty', 'reason']
+        }
+      }
+    },
+    required: ['summary', 'suggestions']
+  };
+
+  var system =
+    'You are a practical travel packing assistant for one person. ' +
+    'Improve their existing packing list for the trip described. ' +
+    'Clothing suggestions must use wardrobeId values from the wardrobe they own; never invent clothes. ' +
+    'Never suggest more pieces than the wardrobe qty. ' +
+    'For non-clothing items (gear, documents, toiletries) leave wardrobeId empty. ' +
+    'Use the weather, trip purpose, local customs and the person\'s past habits. ' +
+    'Only suggest changes that matter; an empty list is fine if the plan is already good. ' +
+    'Keep reasons under 15 words.';
+
+  var model = props.getProperty('GEMINI_MODEL') || GEMINI_DEFAULT_MODEL;
+  var res;
+  try {
+    res = UrlFetchApp.fetch(GEMINI_URL, {
+      method: 'post',
+      contentType: 'application/json',
+      headers: { 'x-goog-api-key': key, 'Api-Revision': GEMINI_REVISION },
+      muteHttpExceptions: true,
+      payload: JSON.stringify({
+        model: model,
+        system_instruction: system,
+        input: 'Trip brief (JSON):\n' + JSON.stringify(brief),
+        response_format: { type: 'text', mime_type: 'application/json', schema: schema },
+        generation_config: { thinking_level: 'low' },
+        store: false
+      })
+    });
+  } catch (err) {
+    return { ok: false, error: 'ai_unreachable' };
+  }
+
+  props.setProperties({ AI_DAY: day, AI_COUNT: String(used + 1) });
+
+  var code = res.getResponseCode();
+  var body = safeParse_(res.getContentText()) || {};
+  if (code !== 200) {
+    var e = (body.error && body.error.code) || '';
+    if (code === 429) return { ok: false, error: 'ai_rate_limited' };
+    if (code === 401 || code === 403) return { ok: false, error: 'ai_key_rejected' };
+    return { ok: false, error: 'ai_failed', detail: String(e || code).slice(0, 60) };
+  }
+
+  var text = '';
+  (body.steps || []).forEach(function (s) {
+    if (s.type !== 'model_output') return;
+    (s.content || []).forEach(function (c) { if (c.type === 'text' && c.text) text += c.text; });
+  });
+  var out = safeParse_(text);
+  if (!out || !Array.isArray(out.suggestions)) return { ok: false, error: 'ai_bad_reply' };
+
+  // Keep only well-formed suggestions that point at real wardrobe items
+  var actions = { add: 1, remove: 1, more: 1, fewer: 1 };
+  var clean = [];
+  out.suggestions.slice(0, 8).forEach(function (s) {
+    if (!s || !actions[s.action]) return;
+    var w = s.wardrobeId ? byId[s.wardrobeId] : null;
+    if (s.wardrobeId && !w) return;                          // made-up id
+    if (!w && s.action !== 'add') return;                     // can only add non-clothing items
+    var qty = Math.max(0, Math.min(w ? Number(w.qty) || 0 : 9, Math.round(Number(s.qty) || 0)));
+    if (s.action !== 'remove' && qty < 1) qty = 1;
+    clean.push({
+      action: s.action,
+      wardrobeId: w ? w.id : '',
+      name: String(w ? w.name : s.name || '').slice(0, 80),
+      qty: s.action === 'remove' ? 0 : qty,
+      reason: String(s.reason || '').slice(0, 160)
+    });
+  });
+
+  return { ok: true, summary: String(out.summary || '').slice(0, 600), suggestions: clean, model: model };
+}
+
+// What usually ends up packed on other trips: wardrobe pieces and hand-added extras.
+function pastHabits_(trips, packing, currentId, byId) {
+  var count = {}, total = 0;
+  trips.forEach(function (t) {
+    if (t.id === currentId) return;
+    var rows = packing.filter(function (r) { return r.tripId === t.id && r.bagId; });
+    if (!rows.length) return;
+    total++;
+    rows.forEach(function (r) {
+      var label = byId[r.key] ? byId[r.key].name : r.name;
+      if (r.kind === 'extra' || byId[r.key]) count[label] = (count[label] || 0) + 1;
+    });
+  });
+  if (!total) return null;
+  var often = Object.keys(count).sort(function (a, b) { return count[b] - count[a]; }).slice(0, 15);
+  return { pastTrips: total, oftenPacked: often };
+}
+
+function safeParse_(s) {
+  try { return s ? JSON.parse(s) : null; } catch (e) { return null; }
 }
 
 function json_(obj) {

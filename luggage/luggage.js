@@ -15,7 +15,7 @@
         const override = local ? new URLSearchParams(location.search).get('api') : null;
         return override || 'https://script.google.com/macros/s/AKfycbyG6E8g4w-czTAZHuGotmwwSCyIJVQoFZ_gxQnOs1qr5h7vnKGHfZvw-2K7RHYHZz1Ffw/exec';
     })();
-    const LUGGAGE_VERSION = 2;                     // must match LUGGAGE_VERSION in apps-script/Code.gs
+    const LUGGAGE_VERSION = 3;                     // must match LUGGAGE_VERSION in apps-script/Code.gs
     const PASS_KEY = 'anmanzil.passcode.v1';       // shared with the tenants dashboard (same site)
     const CACHE_KEY = 'anmanzil.luggage.v1';       // last copy, for reading a bag while offline
     const PHOTO_PX = 320;                          // thumbnail edge in pixels
@@ -71,7 +71,8 @@
         swim: svg('<path d="M3 18c2 0 2-1.5 4.5-1.5S9.5 18 12 18s2-1.5 4.5-1.5S19 18 21 18M3 14c2 0 2-1.5 4.5-1.5S9.5 14 12 14s2-1.5 4.5-1.5S19 14 21 14"/><circle cx="16" cy="6" r="2"/><path d="m6 11 4-4 3 3"/>'),
         brief: svg('<path d="M6 8h12a1 1 0 0 1 1 1v3c0 2-3 4-7 4s-7-2-7-4V9a1 1 0 0 1 1-1z"/><path d="M5 12v7a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-7"/>'),
         gift: svg('<rect x="4" y="9" width="16" height="11" rx="1.5"/><path d="M3 9h18v-0M12 9v11M12 9S10.5 4 8 4.5 7 9 12 9zm0 0s1.5-5 4-4.5S17 9 12 9z"/>'),
-        bolt: svg('<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>')
+        bolt: svg('<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>'),
+        spark: svg('<path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5 18 18M6 18l2.5-2.5M15.5 8.5 18 6"/>')
     };
     const CAT_ICON = { innerwear: I.tee, socks: I.sock, top: I.tee, bottom: I.pants, night: I.moon,
                        outer: I.coat, formal: I.tie, swim: I.swim, footwear: I.shoe };
@@ -81,7 +82,8 @@
         passcode: '', loaded: false, blocked: '',
         wardrobe: [], trips: [], bags: [], packing: [],
         view: 'trips', tripId: null, bagId: null, wfilter: 'all',
-        editingTrip: null, editingItem: null, place: null, photo: ''
+        editingTrip: null, editingItem: null, place: null, photo: '',
+        aiOn: false, ai: {}             // ai[tripId] = { busy, error, summary, suggestions, done: Set }
     };
 
     const $ = s => document.querySelector(s);
@@ -161,6 +163,13 @@
         if (code === 'not_configured') return 'The PASSCODE script property is not set in Apps Script.';
         if (code === 'busy') return 'The sheet is busy. Try again in a moment.';
         if (code === 'invalid_photo') return 'That photo could not be saved. Try a different one.';
+        if (code === 'ai_not_configured') return 'AI is not set up. Add GEMINI_KEY in Apps Script.';
+        if (code === 'ai_daily_limit') return "That's today's AI limit. Try again tomorrow.";
+        if (code === 'ai_rate_limited') return 'Gemini is busy or out of free quota. Try again in a minute.';
+        if (code === 'ai_key_rejected') return 'Gemini rejected the API key. Check GEMINI_KEY.';
+        if (code === 'ai_unreachable') return "Couldn't reach Gemini. Try again.";
+        if (code === 'ai_bad_reply') return 'Gemini sent a reply we could not read. Try again.';
+        if (code === 'ai_failed') return 'Gemini could not answer right now. Try again.';
         if (code === 'unknown_action' || code === 'unknown_table') return 'The sheet script needs updating. Redeploy apps-script/Code.gs.';
         if (err instanceof TypeError || (err && /^http_/.test(err.message))) return "Can't reach the sheet. Check your connection.";
         return 'Could not save (' + (code || (err && err.message) || 'error') + ').';
@@ -183,9 +192,20 @@
     function notice(msg) { $('#notice').textContent = msg || ''; $('#notice').hidden = !msg; }
 
     function showLock(msg) {
+        lockBusy(false);
         $('#lock').hidden = false;
         $('#lockMsg').textContent = msg || '';
         setTimeout(() => $('#lockPass').focus(), 50);
+    }
+
+    // Spinner on the unlock button while the sheet checks the passcode
+    function lockBusy(on) {
+        const btn = $('#lockGo');
+        btn.disabled = on;
+        btn.classList.toggle('busy', on);
+        btn.setAttribute('aria-busy', on ? 'true' : 'false');
+        btn.querySelector('.lock-go-text').textContent = on ? 'Checking…' : 'Unlock';
+        $('#lockPass').disabled = on;
     }
 
     function applyData(d) {
@@ -202,6 +222,7 @@
         try {
             const data = await api('luggageList');
             applyData(data);
+            state.aiOn = !!data.ai;
             writePass(state.passcode);
             saveCache();
             state.loaded = true;
@@ -230,7 +251,13 @@
             state.blocked = "You're offline, so changes can't be saved.";
             setSync('offline');
             notice(errorMessage(err) + (cached ? ' Showing your last saved copy.' : ''));
+            if (!cached && !$('#lock').hidden) {           // first unlock with no connection
+                showLock(errorMessage(err));
+                return;
+            }
+            $('#lock').hidden = true;
         }
+        lockBusy(false);
         render();
     }
 
@@ -492,8 +519,8 @@
 
     function thumbFor(r) {
         if (r.kind === 'essential') return '<span class="thumb ess">' + (ESS_ICON[r.category] || I.star) + '</span>';
-        if (r.kind === 'extra') return '<span class="thumb ess">' + I.star + '</span>';
-        const item = r.kind === 'item' ? findItem(r.key) : null;
+        const item = (r.kind === 'item' || r.kind === 'extra') ? findItem(r.key) : null;   // extras can come from the wardrobe
+        if (r.kind === 'extra' && !item) return '<span class="thumb ess">' + I.star + '</span>';
         if (item && isPhoto(item.photo)) return '<span class="thumb"><img src="' + item.photo + '" alt="" loading="lazy"></span>';
         return '<span class="thumb">' + (CAT_ICON[r.category] || I.tee) + '</span>';
     }
@@ -502,7 +529,7 @@
         return '<span class="item-text"><span class="item-name">' + esc(r.name) +
             (r.need > 1 ? '<span class="qty">×' + r.need + '</span>' : '') + '</span>' +
             (r.kind === 'missing' ? '<span class="item-sub"><span class="badge buy">buy or borrow</span></span>' :
-             r.kind === 'extra' ? '<span class="item-sub">Added by you</span>' : '') + '</span>';
+             r.kind === 'extra' ? '<span class="item-sub">' + (findItem(r.key) ? 'Added from wardrobe' : 'Added by you') + '</span>' : '') + '</span>';
     }
 
     function tripRow(r, bags) {
@@ -564,7 +591,8 @@
             '<div class="stats"><div class="stat"><b>' + plural(plan.days, 'day').split(' ')[0] + '</b><span>' + (plan.days === 1 ? 'day' : 'days') + '</span></div>' +
             '<div class="stat"><b>' + pieces + '</b><span>pieces</span></div>' +
             '<div class="stat"><b>' + toBuy + '</b><span>to buy</span></div></div>' +
-            (plan.notes.length > 1 ? '<ul class="notes">' + plan.notes.slice(1).map(n => '<li>' + esc(n) + '</li>').join('') + '</ul>' : '');
+            (plan.notes.length > 1 ? '<ul class="notes">' + plan.notes.slice(1).map(n => '<li>' + esc(n) + '</li>').join('') + '</ul>' : '') +
+            aiPanel(t);
 
         html += '<div class="section"><div class="section-head"><h3>Bags</h3></div><div class="scroller bag-strip">' +
             bags.map(b => {
@@ -695,8 +723,10 @@
         html += '</div><div class="split-col">';
         html += '<section class="card group"><h3>In this bag<small>' + inBag.length + '</small></h3>' +
             (inBag.length ? '<ul class="items">' + inBag.map(r => line(r, true)).join('') + '</ul>' : '<p class="muted" style="padding:6px 0 12px">Nothing yet. Tick things off as they go in.</p>') +
-            (t ? '<form class="add-row" data-act="addExtra" data-id="' + esc(b.id) + '">' +
-                 '<input class="inp" name="extra" placeholder="Add something else…" maxlength="80" required aria-label="Add something else">' +
+            (t ? '<button class="btn btn-hot btn-block from-wardrobe" data-act="fromWardrobe" data-id="' + esc(b.id) + '">' +
+                 I.tee + '<span>Add from wardrobe</span></button>' +
+                 '<form class="add-row" data-act="addExtra" data-id="' + esc(b.id) + '">' +
+                 '<input class="inp" name="extra" placeholder="Or type something else…" maxlength="80" required aria-label="Add something else">' +
                  '<button class="btn btn-soft" type="submit" aria-label="Add">' + I.plus + '</button></form>' : '') + '</section>';
         if (elsewhere.length) {
             html += '<section class="card group"><h3>In other bags<small>' + elsewhere.length + '</small></h3><ul class="items">' +
@@ -1006,6 +1036,196 @@
         );
     }
 
+    /* ---------- AI suggestions (Gemini, via Apps Script) ---------- */
+
+    const AI_VERB = { add: 'Add', remove: 'Drop', more: 'More', fewer: 'Fewer' };
+
+    function aiPanel(t) {
+        const a = state.ai[t.id];
+        const head = '<div class="ai-head"><h3>' + I.spark + 'AI suggestions</h3>' +
+            (a && !a.busy && a.suggestions ? '<button class="btn btn-sm" data-act="aiClose">Hide</button>' : '') + '</div>';
+
+        if (!state.aiOn) {
+            return '<section class="card ai-card section">' + head +
+                '<p class="key-note">Add a <b>GEMINI_KEY</b> Script property in Apps Script to get personal suggestions from Gemini.</p></section>';
+        }
+        if (!a) {
+            return '<section class="card ai-card section">' + head +
+                '<p class="ai-sum">Gemini looks at this trip, the weather, your wardrobe and what you packed before, then suggests changes.</p>' +
+                '<div class="ai-foot"><button class="btn btn-hot" data-act="aiAsk" data-id="' + esc(t.id) + '">' + I.spark + '<span>Get AI suggestions</span></button></div></section>';
+        }
+        if (a.busy) {
+            return '<section class="card ai-card section">' + head +
+                '<p class="ai-loading"><span class="spin" aria-hidden="true"></span>Thinking about your trip…</p></section>';
+        }
+        if (a.error) {
+            return '<section class="card ai-card section">' + head + '<p class="ai-sum">' + esc(a.error) + '</p>' +
+                '<div class="ai-foot"><button class="btn btn-hot" data-act="aiAsk" data-id="' + esc(t.id) + '">' + I.refresh + '<span>Try again</span></button></div></section>';
+        }
+
+        const open = a.suggestions.filter((s, i) => !a.done.has(i)).length;
+        const rows = a.suggestions.map((s, i) => {
+            const item = s.wardrobeId ? findItem(s.wardrobeId) : null;
+            const pic = item && isPhoto(item.photo) ? '<span class="thumb"><img src="' + item.photo + '" alt=""></span>'
+                      : '<span class="thumb' + (item ? '' : ' ess') + '">' + (item ? (CAT_ICON[item.category] || I.tee) : I.star) + '</span>';
+            const done = a.done.has(i);
+            return '<li>' + pic + '<span class="item-text"><span class="item-name">' + esc(s.name) +
+                (s.qty > 1 ? '<span class="qty">×' + s.qty + '</span>' : '') +
+                '<span class="ai-tag' + (s.action === 'remove' || s.action === 'fewer' ? ' drop' : '') + '">' + AI_VERB[s.action] + '</span></span>' +
+                '<span class="ai-why">' + esc(s.reason) + '</span></span>' +
+                (done ? '<span class="btn btn-sm btn-add on" aria-label="Applied">' + I.check + '</span>'
+                      : '<button class="btn btn-sm" data-act="aiApply" data-i="' + i + '">Accept</button>') + '</li>';
+        }).join('');
+
+        return '<section class="card ai-card section">' + head +
+            (a.summary ? '<p class="ai-sum">' + esc(a.summary) + '</p>' : '') +
+            (a.suggestions.length ? '<ul class="ai-list">' + rows + '</ul>' : '<p class="ai-sum">Your list already looks right for this trip.</p>') +
+            '<div class="ai-foot">' +
+            (open > 1 ? '<button class="btn btn-hot" data-act="aiAll">' + I.check + '<span>Accept all (' + open + ')</span></button>' : '') +
+            '<button class="btn" data-act="aiAsk" data-id="' + esc(t.id) + '">' + I.refresh + '<span>Ask again</span></button></div>' +
+            '<p class="hint" style="margin-top:10px">Suggestions by Gemini. Check them before you pack.</p></section>';
+    }
+
+    async function askAi(tripId) {
+        if (!findTrip(tripId)) return;
+        state.ai[tripId] = { busy: true };
+        render();
+        try {
+            const res = await api('aiSuggest', { tripId });
+            state.ai[tripId] = { summary: res.summary, suggestions: res.suggestions || [], done: new Set() };
+        } catch (err) {
+            if (err && AUTH.indexOf(err.code) !== -1) { delete state.ai[tripId]; reportError(err); return; }
+            state.ai[tripId] = { error: errorMessage(err) };
+        }
+        if (state.view === 'trip' && state.tripId === tripId) render();
+    }
+
+    // Turn one suggestion into a change on the trip's packing rows. Returns the row to save
+    // (or delete), or null when nothing needs to change.
+    function aiChange(tripId, s) {
+        const key = s.wardrobeId || ('ai-' + String(s.name).toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40));
+        const row = state.packing.find(r => r.tripId === tripId && (r.key === key ||
+            (!s.wardrobeId && String(r.name).toLowerCase() === String(s.name).toLowerCase())));
+        const item = s.wardrobeId ? findItem(s.wardrobeId) : null;
+
+        if (s.action === 'remove') return row ? { del: row } : null;
+        if (row) return Number(row.need) === s.qty ? null : { save: Object.assign({}, row, { need: s.qty }) };
+        return { save: { id: tripId + ':' + key, tripId, key, name: item ? item.name : s.name,
+                         category: item ? item.category : 'gear', kind: 'extra', need: Math.max(1, s.qty), bagId: '' } };
+    }
+
+    async function applyAi(tripId, i, quiet) {
+        const a = state.ai[tripId];
+        if (!a || !a.suggestions || a.done.has(i) || !writable()) return false;
+        const ch = aiChange(tripId, a.suggestions[i]);
+        try {
+            if (ch && ch.del) {
+                await deleteRecord('packing', ch.del.id);
+                state.packing = state.packing.filter(r => r.id !== ch.del.id);
+            } else if (ch && ch.save) {
+                await saveRecord('packing', ch.save);
+                state.packing = state.packing.filter(r => r.id !== ch.save.id).concat(ch.save);
+            }
+            a.done.add(i);
+            saveCache();
+            if (!quiet) { render(); toast('Updated your list'); }
+            return true;
+        } catch (err) { reportError(err); return false; }
+    }
+
+    async function applyAllAi(tripId) {
+        const a = state.ai[tripId];
+        if (!a || !a.suggestions || !writable()) return;
+        const dels = [], saves = [];
+        a.suggestions.forEach((s, i) => {
+            if (a.done.has(i)) return;
+            const ch = aiChange(tripId, s);
+            if (ch && ch.del) dels.push(ch.del); else if (ch && ch.save) saves.push(ch.save);
+        });
+        const ok = await saving(document.querySelector('[data-act="aiAll"]'), async () => {
+            if (saves.length) await saveMany('packing', saves);
+            for (const d of dels) await deleteRecord('packing', d.id);
+            const gone = new Set(dels.map(d => d.id).concat(saves.map(x => x.id)));
+            state.packing = state.packing.filter(r => !gone.has(r.id)).concat(saves);
+        });
+        if (ok) { a.suggestions.forEach((s, i) => a.done.add(i)); render(); toast('All suggestions applied'); }
+    }
+
+    /* ---------- Add from wardrobe into a bag ---------- */
+
+    // A wardrobe piece is either already a row on this trip's list (the planner picked it,
+    // or it was added before) or not on the list at all.
+    function rowForPiece(tripId, itemId) {
+        return state.packing.find(r => r.tripId === tripId && r.key === itemId);
+    }
+
+    function openWardrobePicker(bagId) {
+        const b = findBag(bagId);
+        if (!b || !b.tripId) return;
+        state.pickBag = bagId;
+        $('#wardSearch').value = '';
+        $('#wardSub').textContent = 'Tap to put a piece into ' + b.label + '. Planned pieces are packed from your list; anything else is added to it.';
+        renderWardrobePicker();
+        $('#wardDlg').showModal();
+    }
+
+    function renderWardrobePicker() {
+        const b = findBag(state.pickBag);
+        if (!b) return;
+        const q = $('#wardSearch').value.trim().toLowerCase();
+        const items = state.wardrobe
+            .filter(i => !q || String(i.name).toLowerCase().indexOf(q) !== -1 || String(P.LABEL[i.category] || '').toLowerCase().indexOf(q) !== -1)
+            .sort((a, c) => P.CATEGORIES.indexOf(a.category) - P.CATEGORIES.indexOf(c.category) || String(a.name).localeCompare(String(c.name)));
+
+        if (!state.wardrobe.length) {
+            $('#wardList').innerHTML = '<li class="pick-row"><span class="muted">Your wardrobe is empty. Add clothes in the Wardrobe tab first.</span></li>';
+            return;
+        }
+        if (!items.length) { $('#wardList').innerHTML = '<li class="pick-row"><span class="muted">Nothing matches.</span></li>'; return; }
+
+        $('#wardList').innerHTML = items.map(i => {
+            const row = rowForPiece(b.tripId, i.id);
+            const here = row && row.bagId === b.id;
+            const other = row && row.bagId && !here ? findBag(row.bagId) : null;
+            const status = here ? 'In this bag'
+                : other ? 'In ' + other.label
+                : row ? 'On your list' + (row.need > 1 ? ' ×' + row.need : '')
+                : 'Not planned';
+            const pic = isPhoto(i.photo) ? '<span class="thumb"><img src="' + i.photo + '" alt=""></span>'
+                                         : '<span class="thumb">' + (CAT_ICON[i.category] || I.tee) + '</span>';
+            const label = here ? 'Remove' : other ? 'Move here' : 'Add';
+            return '<li class="pick-row' + (here ? ' done' : '') + '">' + pic +
+                '<span class="item-text"><span class="item-name">' + esc(i.name) + '<span class="qty">×' + esc(i.qty) + '</span></span>' +
+                '<span class="item-sub">' + esc(P.LABEL[i.category] || '') + ' · ' + esc(status) + '</span></span>' +
+                '<button type="button" class="btn btn-add' + (here ? ' on' : '') + '" data-piece="' + esc(i.id) + '" aria-pressed="' + !!here + '">' +
+                (here ? I.check : I.plus) + '<span>' + label + '</span></button></li>';
+        }).join('');
+    }
+
+    function togglePiece(itemId) {
+        const b = findBag(state.pickBag);
+        const item = findItem(itemId);
+        if (!b || !item || !writable()) return;
+        const row = rowForPiece(b.tripId, itemId);
+        const after = () => renderWardrobePicker();
+
+        if (row && row.bagId === b.id) {
+            // Take it out: a planned row goes back to "still to pack"; a hand-added one is removed
+            if (row.kind === 'extra') removeExtra(row.id); else setRowBag(row.id, '');
+        } else if (row) {
+            setRowBag(row.id, b.id);                       // planned (or in another bag): pack it here
+        } else {
+            const added = { id: b.tripId + ':' + item.id, tripId: b.tripId, key: item.id, name: item.name,
+                            category: item.category, kind: 'extra', need: 1, bagId: b.id };
+            quick(
+                () => { state.packing = state.packing.concat(added); },
+                () => { state.packing = state.packing.filter(r => r.id !== added.id); },
+                () => saveRecord('packing', added)
+            );
+        }
+        after();
+    }
+
     /* ---------- QR labels ---------- */
 
     function bagUrl(id) { return location.origin + location.pathname + '?bag=' + encodeURIComponent(id); }
@@ -1094,6 +1314,11 @@
                 }
                 case 'deleteBag': deleteBag(id); break;
                 case 'qr': openQr(id); break;
+                case 'fromWardrobe': openWardrobePicker(id); break;
+                case 'aiAsk': askAi(id); break;
+                case 'aiApply': applyAi(state.tripId, Number(el.dataset.i)); break;
+                case 'aiAll': applyAllAi(state.tripId); break;
+                case 'aiClose': delete state.ai[state.tripId]; render(); break;
                 case 'pack': setRowBag(id, state.bagId); break;
                 case 'unpack': {
                     const r = state.packing.find(x => x.id === id);
@@ -1126,6 +1351,12 @@
             });
         });
 
+        $('#wardSearch').addEventListener('input', renderWardrobePicker);
+        $('#wardList').addEventListener('click', e => {
+            const b = e.target.closest('[data-piece]');
+            if (b) togglePiece(b.dataset.piece);
+        });
+
         $('#tFind').addEventListener('click', findPlaces);
         $('#tDest').addEventListener('input', () => { state.place = null; $('#tPlace').textContent = ''; });
         $('#tDest').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); findPlaces(); } });
@@ -1144,9 +1375,11 @@
 
         $('#lockForm').addEventListener('submit', e => {
             e.preventDefault();
+            if ($('#lockGo').disabled) return;
             state.passcode = $('#lockPass').value;
             $('#lockPass').value = '';
             $('#lockMsg').textContent = '';
+            lockBusy(true);
             connect();
         });
         $('#lockBtn').addEventListener('click', lockDevice);
